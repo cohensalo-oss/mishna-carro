@@ -5,6 +5,9 @@ import * as A from './audio.js';
 import { listen, compare, splitParts, phraseAround, speechSupported } from './shinun.js';
 import * as L from './lesson.js';
 
+// muda junto com sw.js: use tools/bump.py
+const VERSION = 7;
+
 const app = document.getElementById('app');
 const dock = document.getElementById('dock');
 const dockExtra = document.getElementById('dock-extra');
@@ -45,6 +48,7 @@ async function route() {
   for (const f of fns) { try { await f(); } catch {} }
   showDock(false);
   dockExtra.innerHTML = '';
+  drawUpdate();
   const [view, ...args] = (location.hash.replace(/^#\/?/, '') || 'home').split('/').map(decodeURIComponent);
   const views = { home, upload, record, review, study, chapter, car, settings: settingsView };
   try {
@@ -55,6 +59,69 @@ async function route() {
       <div class="card warn"><p>${esc(e.message || e)}</p></div>`;
   }
   window.scrollTo(0, 0);
+}
+
+// ---------------- atualização ----------------
+// A versão nova baixa inteira e fica esperando (sw.js). Só entra quando o usuário aperta o botão.
+let swReg = null, updating = false, laterUntil = 0;
+const updateReady = () => !!(swReg && swReg.waiting && swReg.active);
+// não atrapalha (nem recarrega) no meio do estudo no carro ou de uma gravação
+const busyScreen = () => /^#\/(car|record|review|upload)\b/.test(location.hash);
+
+function drawUpdate() {
+  const bar = document.getElementById('update');
+  if (bar) bar.hidden = !updateReady() || busyScreen() || Date.now() < laterUntil;
+  if (bar && !bar.hidden) { // (index.html de uma versão antiga não tem a faixa)
+    bar.querySelector('#upNow').onclick = applyUpdate;
+    bar.querySelector('#upLater').onclick = () => { laterUntil = Date.now() + 3600e3; drawUpdate(); };
+  }
+  const box = $('#upBox');
+  if (!box) return;
+  box.innerHTML = `<p class="muted small">גרסה ${VERSION}${updateReady() ? ' · יש גרסה חדשה' : ''}</p>` + (updateReady()
+    ? '<button class="primary" id="upSet">⬇️ עדכון עכשיו</button>' : '<button id="upCheck">🔄 בדיקת עדכונים</button>');
+  $('#upSet')?.addEventListener('click', applyUpdate);
+  $('#upCheck')?.addEventListener('click', checkUpdate);
+}
+
+function applyUpdate() {
+  if (updating) return;
+  updating = true;
+  toast('מעדכן…', 8000);
+  if (!swReg?.waiting) { location.reload(); return; }
+  navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true });
+  swReg.waiting.postMessage('skipWaiting');
+  setTimeout(() => location.reload(), 6000); // por garantia
+}
+
+// espera a versão que está baixando ficar pronta (true) ou falhar (false)
+const installed = w => new Promise(r => {
+  const f = () => { if (w.state !== 'installing') { w.removeEventListener('statechange', f); r(w.state !== 'redundant'); } };
+  w.addEventListener('statechange', f);
+  f();
+});
+
+async function checkUpdate() {
+  if (!swReg) { toast('העדכון אינו זמין בדפדפן הזה'); return; }
+  toast('בודק…', 20000);
+  try {
+    await swReg.update();
+    const w = swReg.installing;
+    if (w && !(await installed(w))) throw new Error('install');
+    laterUntil = 0;
+    drawUpdate();
+    toast(updateReady() ? 'יש גרסה חדשה' : 'האפליקציה מעודכנת ✓');
+  } catch { toast('הבדיקה נכשלה. בדקו את החיבור לאינטרנט ונסו שוב.', 5000); }
+}
+
+function watchUpdates(reg) {
+  swReg = reg;
+  reg.addEventListener('updatefound', () => { if (reg.installing) installed(reg.installing).then(drawUpdate); });
+  if (reg.installing) installed(reg.installing).then(drawUpdate);
+  drawUpdate();
+  const check = () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); };
+  document.addEventListener('visibilitychange', check); // ao voltar para o app
+  window.addEventListener('online', check);
+  setInterval(check, 30 * 60e3);
 }
 
 function header(text, back = '#/') {
@@ -438,7 +505,9 @@ async function car(tid, ch, m) {
         if (hits >= 2 && hits >= 0.6 * (k - (w1 - w0) + 1)) reach = k;
       }
       if (reach >= 0) {
-        const end = w0 + reach + 1;
+        let end = w0 + reach + 1;
+        // faltou só a última palavra da frase (o reconhecimento costuma perdê-la): conta a frase toda
+        if (end < n && (end + 1 === n || tokens[end].brk === 2)) end++;
         const ext = compare(tokens.slice(w0, end), heard, softOf(w0, end));
         if (passes(ext) || !passes(part)) return { res: ext, end };
       }
@@ -741,6 +810,8 @@ async function settingsView() {
     <label class="field"><span>מהירות השיעור</span>
       <select id="lessonRate">${[1, 1.25, 1.5, 1.75, 2].map(n => `<option value="${n}" ${n === s.lessonRate ? 'selected' : ''}>×${n}</option>`).join('')}</select></label>
     <label class="switch"><span>המשך אוטומטי<small>בסוף עוברים לבד למשנה הבאה</small></span><input type="checkbox" id="advance" ${s.advance ? 'checked' : ''}></label>
+    <h2>עדכון האפליקציה</h2>
+    <div id="upBox"></div>
     <h2>בדיקת זיהוי הדיבור</h2>
     <button id="test">🎤 אמרו משפט</button>
     <div class="heard" id="heard" style="margin-top:8px"></div>
@@ -749,6 +820,7 @@ async function settingsView() {
     <div class="row"><button id="exp">⬇️ ייצוא גיבוי</button><button id="imp">⬆️ ייבוא גיבוי</button>
       <input type="file" id="impIn" accept=".json,application/json" hidden></div>
     <p class="muted small" style="margin-top:24px">נוסח המשנה: ספריא (תורת אמת). השיעורים: <a href="https://ecohen100-collab.github.io/mishna-yomit/" target="_blank" rel="noopener">משנה יומית</a>.</p>`;
+  drawUpdate();
   const save = async () => { await db.put('kv', 'settings', settings); };
   for (const k of ['repeats', 'partMax', 'threshold', 'attempts', 'lessonRate']) $('#' + k).onchange = e => { settings[k] = +e.target.value; L.setRate(settings.lessonRate); save(); };
   for (const k of ['shinun', 'parts', 'lesson', 'advance']) $('#' + k).onchange = e => { settings[k] = e.target.checked; save(); };
@@ -803,18 +875,6 @@ async function importBackup(file) {
   window.addEventListener('hashchange', route);
   route();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    const hadController = !!navigator.serviceWorker.controller;
-    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
-      // בודק עדכונים גם כשחוזרים לאפליקציה שהייתה פתוחה ברקע
-      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
-    }).catch(() => {});
-    // גרסה חדשה נכנסה לפעולה: טוענים מחדש פעם אחת (לא באמצע לימוד ברכב או הקלטה)
-    let reloaded = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController || reloaded) return;
-      if (/^#\/(car|record|review)\//.test(location.hash)) return;
-      reloaded = true;
-      location.reload();
-    });
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(watchUpdates).catch(() => {});
   }
 })();
