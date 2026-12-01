@@ -4,16 +4,17 @@ import { chapterText, tokenize, letters, gem } from './text.js';
 import * as A from './audio.js';
 import { listen, compare, splitParts, phraseAround, speechSupported } from './shinun.js';
 import * as L from './lesson.js';
+import * as M from './match.js';
 
 // muda junto com sw.js: use tools/bump.py
-const VERSION = 7;
+const VERSION = 8;
 
 const app = document.getElementById('app');
 const dock = document.getElementById('dock');
 const dockExtra = document.getElementById('dock-extra');
 const byId = Object.fromEntries(TRACTATES.map(t => [t.id, t]));
 
-const DEFAULTS = { repeats: 3, shinun: true, parts: true, partMax: 16, threshold: 80, attempts: 4, lesson: true, lessonRate: 1, advance: true };
+const DEFAULTS = { repeats: 3, shinun: true, parts: true, partMax: 16, check: 'audio', level: 'normal', threshold: 80, attempts: 4, lesson: true, lessonRate: 1, advance: true };
 let settings = { ...DEFAULTS };
 
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -144,7 +145,7 @@ async function home() {
       <button class="home-card" data-href="#/upload"><b>🎙️ הקלטת פרק</b><span>קוראים פרק, והאפליקציה מחלקת אותו למשניות</span></button>
       <button class="home-card" data-href="#/settings"><b>⚙️ הגדרות</b><span>חזרות, שינון, גיבוי</span></button>
     </div>
-    ${speechSupported ? '' : '<div class="card warn small">בדפדפן הזה אין זיהוי דיבור, ולכן השינון כבוי. באנדרואיד פתחו את האפליקציה ב־Chrome.</div>'}`;
+    ${speechSupported || settings.check === 'audio' ? '' : '<div class="card warn small">בדפדפן הזה אין זיהוי דיבור, ולכן השינון כבוי. באנדרואיד פתחו את האפליקציה ב־Chrome.</div>'}`;
 }
 
 // ---------------- escolher capítulo para gravar ----------------
@@ -515,31 +516,150 @@ async function car(tid, ch, m) {
     return { res: part, end: w1 };
   }
 
+  // ---- comparação som com som: a gravação do usuário é a referência ----
+  let ref = null; // análise da gravação desta mishna (tempos contados a partir de seg[0])
+  const audioCheck = () => settings.check === 'audio';
+  async function loadRef(seg) {
+    const a = Math.max(0, Math.round(seg[0] * buf.sampleRate)), b = Math.round(seg[1] * buf.sampleRate);
+    ref = M.analyze(await A.resample(buf.getChannelData(0).slice(a, b), buf.sampleRate, M.RATE));
+  }
+  // palavras que caem dentro de [a,b] (s, na gravação inteira)
+  const wordsIn = (seg, a, b, w0, w1) => {
+    const out = [];
+    for (let w = w0; w < w1; w++) {
+      const s = w ? bounds[w].e : seg[0], e = w + 1 < tokens.length ? bounds[w + 1].s : seg[1];
+      if ((s + e) / 2 > a && (s + e) / 2 < b || Math.min(e, b) - Math.max(s, a) > 0.5 * (b - a)) out.push(w);
+    }
+    return out;
+  };
+
+  // Devolve o mesmo formato do texto, mais spots = onde errou (tempos na gravação e na repetição)
+  function judgeAudio(seg, w0, w1, att, prev) {
+    const n = tokens.length, t0 = seg[0];
+    const r = M.judge(ref, att, wordFrom(seg, w0) - t0 + (w0 ? 0.12 : 0), (w1 >= n ? seg[1] : bounds[w1].s) - t0, M.LEVELS[settings.level] || M.LEVELS.normal);
+    if (r.silent) return null;
+    // disse duas vezes a mesma coisa no mesmo lugar, depois de ouvir a correção: é o jeito dele de falar
+    if (prev) r.bad = r.bad.filter(b => b.skip || !prev.r.bad.some(p => !p.skip && p.a < b.b && b.a < p.b && M.sameSaying(prev.att, [p.qa, p.qb], att, [b.qa, b.qb])));
+    let end = w1;
+    while (end < n && (end + 1 >= n ? seg[1] : bounds[end + 1].s) - t0 <= r.endT + 0.3) end++;
+    if (end < w1 + 2 && end < n) end = w1;
+    if (end > w1 && end < n && (end + 1 === n || tokens[end].brk === 2)) end++;
+    const grade = (to, bad) => {
+      const ok = new Array(to - w0).fill(true), spots = bad.map(b => ({ ...b, a: b.a + t0, b: b.b + t0 }));
+      for (const s of spots) for (const w of wordsIn(seg, s.a, s.b, w0, to)) ok[w - w0] = false;
+      const lost = bad.reduce((s, b) => s + b.n, 0);
+      return { res: { ok, score: Math.max(0, 1 - lost / (r.frames || 1)), serious: bad.some(b => b.hard) }, end: to, spots, r };
+    };
+    const full = grade(end, r.bad);
+    if (end === w1 || passes(full.res)) return full;
+    // foi além e errou só na parte a mais: vale o trecho pedido
+    const lim = (w1 >= n ? seg[1] : bounds[w1].s) - t0;
+    const part = grade(w1, r.bad.filter(b => b.a < lim));
+    return passes(part.res) ? part : full;
+  }
+
+  // Correção: o que o usuário disse, a mesma palavra na gravação, e depois o trecho certo da gravação
+  async function correct(seg, w0, end, res, spots, said) {
+    const n = tokens.length;
+    const play = async (msg, fn) => {
+      await waitIfPaused();
+      if (sessionOver || skipTo) return false;
+      const signal = newStage();
+      if (msg) setStage('wrong', msg);
+      await fn(signal);
+      if (signal.aborted && signal.reason !== 'pause') return false;
+      await A.sleep(350, signal);
+      return !signal.aborted || signal.reason === 'pause';
+    };
+    let list;
+    if (spots) {
+      list = [...spots].sort((x, y) => (y.hard ? 1 : 0) - (x.hard ? 1 : 0) || y.n - x.n).slice(0, 2).sort((x, y) => x.a - y.a);
+    } else {
+      const m = w0 + Math.max(0, res.firstMiss);
+      let k = m + 1;
+      while (k < end && k < m + 3 && res.ok[k - w0] === false) k++;
+      list = [{ w: [m, k] }];
+    }
+    for (const s of list) {
+      const ws = s.w ? null : wordsIn(seg, s.a, s.b, w0, end);
+      const range = s.w || (ws.length ? [ws[0], ws.at(-1) + 1] : null);
+      if (range) paint(range);
+      const label = range ? ` "${tokens.slice(range[0], Math.min(range[1], range[0] + 3)).map(t => t.disp).join(' ')}"` : '';
+      if (spots && said && !s.skip && s.qa >= 0 && s.qb - s.qa > 0.2) {
+        const a = Math.max(0, s.qa - 0.15), b = s.qb + 0.15;
+        if (!(await play('כך אמרתם:', sig => A.playRange(said, a, b, sig)))) return;
+      }
+      // a palavra certa, da gravação
+      const msg = s.skip ? `דילגתם על${label}:` : `כך בהקלטה:${label}`;
+      if (!(await play(msg, sig => (s.w ? playWords(seg, s.w[0], s.w[1], sig)
+        : A.playRange(buf, Math.max(seg[0], s.a - 0.15), Math.min(seg[1], s.b + 0.15), sig))))) return;
+    }
+    // e o trecho certo: a parte inteira, ou (se for longa) a frase em que errou
+    let p0 = w0, p1 = end;
+    if (end - w0 > settings.partMax * 1.5) {
+      const miss = w0 + Math.max(0, res.ok.indexOf(false));
+      const last = w0 + Math.max(0, res.ok.lastIndexOf(false));
+      p0 = Math.max(w0, phraseAround(tokens, miss)[0]);
+      p1 = Math.min(end, Math.max(phraseAround(tokens, miss)[1], Math.min(miss + 4, n), last - miss < 6 ? last + 1 : 0));
+    }
+    paint([p0, p1]);
+    await play('הקשיבו לקטע הנכון', sig => playWords(seg, p0, p1, sig));
+  }
+
   // ---- uma unidade de שינון (parte ou mishna inteira) ----
   // Devolve até onde o usuário chegou se passou (pode ser além de w1), ou null se não passou.
   async function drill(seg, [w0, w1], label, playFirst) {
     const n = tokens.length;
     const restDur = wordTo(seg, n) - wordFrom(seg, w0);
+    const maxMs = restDur * 1800 + 6000;
+    let prev = null; // tentativa anterior (som com som)
+    let heardFirst = !playFirst;
     for (let attempt = 1; attempt <= settings.attempts; attempt++) {
       await waitIfPaused();
       if (sessionOver || skipTo) return;
       let signal = newStage();
-      if (playFirst && attempt === 1) {
+      if (!heardFirst) {
         setStage('listen', `הקשיבו: ${label}`);
         paint([w0, w1]);
         await playWords(seg, w0, w1, signal);
-        if (signal.aborted) { if (signal.reason === 'pause') { attempt--; continue; } if (signal.reason === 'skip') return; return; }
+        if (signal.aborted) { if (signal.reason === 'pause') { attempt--; continue; } return; }
+        heardFirst = true;
         await A.sleep(400, signal);
       }
-      setStage('turn', `תורכם: חזרו על ${label}${attempt > 1 ? ` (ניסיון ${attempt})` : ''}`);
+      const ask = `תורכם: חזרו על ${label}${attempt > 1 ? ` (ניסיון ${attempt})` : ''}`;
+      setStage('turn', ask);
       paint([w0, w1]);
       heardEl.textContent = '';
-      await A.cue('turn');
-      let heard = '';
+      let out = null, said = null, att = null;
+      let mic = null;
       try {
-        heard = await listen({ maxMs: restDur * 1800 + 6000, signal, onText: t => (heardEl.textContent = t) });
+        if (audioCheck()) {
+          mic = await A.openMic();
+          await A.cue('turn');
+          const stop = new AbortController();
+          stageEl.onclick = () => stop.abort();
+          heardEl.textContent = 'אפשר לגעת במסגרת למעלה כשסיימתם';
+          const rec = signal.aborted ? null : await mic.listen({ maxMs, signal, stop: stop.signal, onState: () => setStage('turn', ask + ' · מקשיב…') });
+          stageEl.onclick = null;
+          mic.close();
+          heardEl.textContent = '';
+          if (rec && !signal.aborted) {
+            setStage('turn', 'בודק…');
+            await A.sleep(30); // deixa a tela atualizar antes da conta
+            att = M.analyze(await A.resample(rec.data, rec.rate, M.RATE));
+            said = A.toBuffer(rec.data, rec.rate);
+            out = judgeAudio(seg, w0, w1, att, prev);
+          }
+        } else {
+          await A.cue('turn');
+          const heard = await listen({ maxMs, signal, onText: t => (heardEl.textContent = t) });
+          if (heard) out = judge(w0, w1, heard);
+        }
       } catch (e) {
-        toast(e.message, 5000);
+        mic?.close();
+        stageEl.onclick = null;
+        const denied = e.name === 'NotAllowedError';
+        toast(denied ? 'המיקרופון חסום. אשרו גישה למיקרופון לאתר הזה.' : e.message, 5000);
         settings.shinun = false;
         return;
       }
@@ -547,12 +667,12 @@ async function car(tid, ch, m) {
         if (signal.reason === 'pause') { attempt--; continue; }
         return;
       }
-      if (!heard) {
+      if (!out) {
         setStage('wrong', 'לא שמעתי כלום. עוד פעם.');
         await A.cue('bad');
         continue;
       }
-      const { res, end } = judge(w0, w1, heard);
+      const { res, end, spots } = out;
       const okArr = new Array(n);
       res.ok.forEach((v, i) => (okArr[w0 + i] = v));
       paint(null, okArr);
@@ -564,23 +684,13 @@ async function car(tid, ch, m) {
         await A.sleep(end > w1 ? 1500 : 900, signal);
         return end;
       }
-      setStage('wrong', `${pct}%${res.serious ? ' · חסר או הוחלף משהו חשוב' : ''}. הקשיבו לתיקון`);
+      setStage('wrong', `${pct}%. הקשיבו לתיקון`);
       await A.cue('bad');
-      const miss = w0 + Math.max(0, res.firstMiss);
-      const [p0, p1] = phraseAround(tokens, miss);
-      const c1 = Math.min(end, Math.max(p1, miss + 4));
-      signal = newStage();
-      paint([Math.max(w0, p0), c1]);
-      await playWords(seg, Math.max(w0, p0), c1, signal);
-      if (signal.aborted && signal.reason !== 'pause') return;
-      await A.sleep(500, signal);
+      await correct(seg, w0, end, res, spots, said);
+      if (stageCtl.signal.aborted && stageCtl.signal.reason !== 'pause') return;
+      prev = att ? { att, r: out.r } : null;
     }
-    // não chegou lá: ouve mais uma vez e segue
-    if (sessionOver || skipTo) return;
-    const signal = newStage();
-    setStage('listen', `עוד פעם: ${label}`);
-    paint([w0, w1]);
-    await playWords(seg, w0, w1, signal);
+    // não chegou lá: segue (a correção acabou de tocar o trecho certo)
     return null;
   }
 
@@ -652,7 +762,8 @@ async function car(tid, ch, m) {
       await A.sleep(700, signal);
     }
     // 2) שינון
-    if (settings.shinun && speechSupported) {
+    if (settings.shinun && (audioCheck() || speechSupported)) {
+      if (audioCheck()) await loadRef(seg);
       const n = tokens.length, max = settings.partMax;
       // os trechos a partir da palavra a (refeito depois de cada trecho, porque o usuário pode ter ido além)
       const planFrom = a => splitParts(tokens.slice(a), max).map(([x, y]) => [x + a, y + a]);
@@ -802,6 +913,10 @@ async function settingsView() {
     <label class="switch"><span>שינון בחלקים<small>במשנה ארוכה: קודם כל קטע, ואחר כך הכול</small></span><input type="checkbox" id="parts" ${s.parts ? 'checked' : ''}></label>
     <label class="field"><span>אורך מרבי של קטע בשינון (מילים). הקטעים נגמרים בסוף משפט, לכן רובם קצרים יותר</span>
       <select id="partMax">${[8, 10, 12, 16, 20, 25, 30, 40].map(n => `<option ${n === s.partMax ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    <label class="field"><span>איך בודקים את החזרה שלך</span>
+      <select id="check">${[['audio', 'השוואה להקלטה שלי (בלי אינטרנט)'], ['text', 'זיהוי דיבור והשוואה לטקסט']].map(([v, t]) => `<option value="${v}" ${v === s.check ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+    <label class="field"><span>רמת הקפדה (בהשוואה להקלטה)</span>
+      <select id="level">${[['lenient', 'מקל'], ['normal', 'רגיל'], ['strict', 'מקפיד']].map(([v, t]) => `<option value="${v}" ${v === s.level ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
     <label class="field"><span>אחוז הצלחה מינימלי למעבר</span>
       <select id="threshold">${[50, 60, 70, 75, 80, 85, 90].map(n => `<option ${n === s.threshold ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
     <label class="field"><span>מספר ניסיונות בשינון</span>
@@ -823,6 +938,7 @@ async function settingsView() {
   drawUpdate();
   const save = async () => { await db.put('kv', 'settings', settings); };
   for (const k of ['repeats', 'partMax', 'threshold', 'attempts', 'lessonRate']) $('#' + k).onchange = e => { settings[k] = +e.target.value; L.setRate(settings.lessonRate); save(); };
+  for (const k of ['check', 'level']) $('#' + k).onchange = e => { settings[k] = e.target.value; save(); };
   for (const k of ['shinun', 'parts', 'lesson', 'advance']) $('#' + k).onchange = e => { settings[k] = e.target.checked; save(); };
   $('#test').onclick = async () => {
     $('#heard').textContent = '…';

@@ -98,6 +98,75 @@ export async function startRecorder() {
   };
 }
 
+// Microfone para o שינון: devolve o som (mono) desde go() até o usuário parar de falar.
+export async function openMic() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true },
+  });
+  const c = ac();
+  const src = c.createMediaStreamSource(stream), node = c.createScriptProcessor(2048, 1, 1), mute = c.createGain();
+  mute.gain.value = 0;
+  src.connect(node); node.connect(mute).connect(c.destination);
+  let on = null;
+  node.onaudioprocess = e => on?.(new Float32Array(e.inputBuffer.getChannelData(0)));
+  const close = () => { on = null; try { src.disconnect(); node.disconnect(); mute.disconnect(); } catch {} stream.getTracks().forEach(t => t.stop()); };
+  return {
+    close,
+    // maxMs: limite; silenceMs: silêncio que encerra; startMs: espera máxima até começar a falar
+    listen: ({ maxMs, silenceMs = 2200, startMs = 9000, signal, stop, onState }) => new Promise(res => {
+      const chunks = [], db = [];
+      const ms = (2048 / c.sampleRate) * 1000;
+      let done = false, quiet = 0, loud = 0, spoke = false;
+      const finish = () => {
+        if (done) return;
+        done = true; on = null; clearTimeout(t);
+        const out = new Float32Array(chunks.reduce((s, x) => s + x.length, 0));
+        let p = 0;
+        for (const x of chunks) { out.set(x, p); p += x.length; }
+        res(spoke ? { data: out, rate: c.sampleRate } : null);
+      };
+      // se o microfone não mandar nada (fone ocupado, por exemplo), não fica preso
+      const t = setTimeout(finish, maxMs + 3000);
+      signal?.addEventListener('abort', finish, { once: true });
+      stop?.addEventListener('abort', finish, { once: true });
+      on = x => {
+        chunks.push(x);
+        let s = 0;
+        for (const v of x) s += v * v;
+        const d = 10 * Math.log10(s / x.length + 1e-10);
+        db.push(d);
+        const sorted = db.slice().sort((a, b) => a - b);
+        const lo = sorted[Math.floor(sorted.length * 0.1)], hi = sorted[Math.floor(sorted.length * 0.95)];
+        const speech = d > lo + Math.max(7, 0.4 * (hi - lo));
+        if (speech) { loud += ms; quiet = 0; if (loud > 250 && !spoke) { spoke = true; onState?.('speech'); } } else quiet += ms;
+        const T = chunks.length * ms;
+        if (T > maxMs || (spoke ? quiet > silenceMs : T > startMs)) finish();
+      };
+    }),
+  };
+}
+
+// muda a taxa de amostragem (para 16 kHz, usada na comparação)
+export async function resample(data, from, to) {
+  if (from === to) return data;
+  const off = new OfflineAudioContext(1, Math.max(1, Math.ceil((data.length * to) / from)), to);
+  const b = off.createBuffer(1, data.length, from);
+  b.copyToChannel(data, 0);
+  const src = off.createBufferSource();
+  src.buffer = b; src.connect(off.destination); src.start();
+  return (await off.startRendering()).getChannelData(0);
+}
+
+// um AudioBuffer a partir de amostras (com o volume ajustado)
+export function toBuffer(data, rate) {
+  let peak = 0;
+  for (const v of data) peak = Math.max(peak, Math.abs(v));
+  const g = peak ? Math.min(8, 0.8 / peak) : 1;
+  const b = ac().createBuffer(1, data.length, rate);
+  b.copyToChannel(data.map(v => v * g), 0);
+  return b;
+}
+
 // ---------- divisão automática ----------
 const HOP = 0.02;
 const energyCache = new WeakMap();
