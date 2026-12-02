@@ -7,7 +7,7 @@ import * as L from './lesson.js';
 import * as M from './match.js';
 
 // muda junto com sw.js: use tools/bump.py
-const VERSION = 8;
+const VERSION = 9;
 
 const app = document.getElementById('app');
 const dock = document.getElementById('dock');

@@ -186,7 +186,7 @@ function energy(buf) {
   const sorted = Array.from(e).sort((a, b) => a - b);
   const lo = sorted[Math.floor(n * 0.1)] ?? -100;
   const hi = sorted[Math.floor(n * 0.8)] ?? 0;
-  r = { e, thr: lo + 0.3 * (hi - lo) };
+  r = { e, hi, thr: lo + 0.3 * (hi - lo) };
   energyCache.set(buf, r);
   return r;
 }
@@ -211,17 +211,24 @@ export function findGaps(buf, minGap = 0.2) {
 
 // Onde a fala realmente começa e termina dentro de [a, b] (corta o silêncio das pontas).
 export function trimRange(buf, a, b, padIn = 0.25, padOut = 0.35) {
-  const { e, thr } = energy(buf);
+  const { e, thr, hi } = energy(buf);
   const i0 = Math.max(0, Math.floor(a / HOP)), i1 = Math.min(e.length, Math.ceil(b / HOP));
   const MIN = 4; // 80 ms seguidos de som contam como fala (um clique não conta)
-  let on = -1, off = -1, run = 0;
+  // pedaços de som separados por pelo menos 160 ms de silêncio
+  const parts = [];
   for (let i = i0; i < i1; i++) {
-    if (e[i] >= thr) { if (++run >= MIN) { on = i - MIN + 1; break; } } else run = 0;
+    if (e[i] < thr) continue;
+    const l = parts.at(-1);
+    if (l && i - l.to <= 8) { l.to = i; l.run = i - l.last === 1 ? l.run + 1 : 1; l.max = Math.max(l.max, e[i]); } else parts.push({ from: i, to: i, run: 1, best: 0, max: e[i] });
+    const c = parts.at(-1);
+    c.last = i;
+    c.best = Math.max(c.best || 0, c.run);
   }
-  run = 0;
-  for (let i = i1 - 1; i >= i0; i--) {
-    if (e[i] >= thr) { if (++run >= MIN) { off = i + MIN; break; } } else run = 0;
-  }
+  // barulho nas pontas (mexer no celular, respirar): curto demais ou bem mais fraco que a fala
+  const weak = p => p.best < MIN || (p.max < hi - 15 && (p.to - p.from) * HOP < 1.5);
+  while (parts.length && weak(parts[0])) parts.shift();
+  while (parts.length && weak(parts.at(-1))) parts.pop();
+  const on = parts.length ? parts[0].from : -1, off = parts.length ? parts.at(-1).to + 1 : -1;
   if (on < 0 || off <= on) return [a, b];
   return [Math.max(a, on * HOP - padIn), Math.min(b, off * HOP + padOut)];
 }

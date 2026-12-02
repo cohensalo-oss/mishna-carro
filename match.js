@@ -1,10 +1,12 @@
+import { METRIC } from './metric.js';
+
 // Compara a repetição do usuário com a gravação dele, som com som (sem passar por texto).
 // Usa o timbre da fala (MFCC), que quase não depende da altura da voz: a melodia pode mudar.
 const SR = 16000, N = 512, HOP = 320, WIN = 400, MELS = 26, CEPS = 12; // quadros de 20 ms
 export const FRAME = HOP / SR;
 export const RATE = SR;
 // rigor: custo a partir do qual um trecho conta como erro, e quantos segundos de fala pulados contam
-export const LEVELS = { lenient: { hard: 0.97, jump: 0.55 }, normal: { hard: 0.91, jump: 0.44 }, strict: { hard: 0.86, jump: 0.36 } };
+export const LEVELS = { lenient: { hard: 0.9, jump: 0.6, meanMax: 0.78 }, normal: { hard: 0.86, jump: 0.5 }, strict: { hard: 0.81, jump: 0.5, meanMax: 0.74 } };
 
 // ---- características ----
 const cosT = new Float64Array(N / 2), sinT = new Float64Array(N / 2);
@@ -52,11 +54,13 @@ function voiced(en, thr) {
 }
 
 // x: Float32Array a 16 kHz. Energia por banda de cada quadro + quais quadros são fala + ruído de fundo.
-export function analyze(x) {
-  const n = Math.max(0, Math.floor((x.length - WIN) / HOP) + 1);
+// speed: quantos quadros por quadro normal (> 1 para quem fala mais rápido)
+export function analyze(x, speed = 1) {
+  const hop = Math.round(HOP / speed), frame = hop / SR;
+  const n = Math.max(0, Math.floor((x.length - WIN) / hop) + 1);
   const mels = [], en = new Float32Array(n);
   for (let i = 0; i < n; i++) {
-    const re = new Float64Array(N), im = new Float64Array(N), o = i * HOP;
+    const re = new Float64Array(N), im = new Float64Array(N), o = i * hop;
     let e = 0;
     for (let k = 0; k < WIN; k++) {
       const s = x[o + k] - 0.97 * (o + k ? x[o + k - 1] : 0);
@@ -67,12 +71,12 @@ export function analyze(x) {
     fft(re, im);
     mels.push(Float64Array.from(bank, w => { let s = 0; for (const [k, v] of w) s += v * (re[k] * re[k] + im[k] * im[k]); return s; }));
   }
-  if (!n) return { mels, t: [], n, en, hi: 0, thr: 0, noise: new Float64Array(MELS), level: new Float64Array(MELS) };
+  if (!n) return { x, frame, mels, t: [], n, en, hi: 0, thr: 0, noise: new Float64Array(MELS), level: new Float64Array(MELS) };
   const lo = quant(en, 0.08), hi = quant(en, 0.85), thr = Math.max(lo + 0.3 * (hi - lo), hi - 30);
   const t = voiced(en, thr);
   const noise = Float64Array.from({ length: MELS }, (_, m) => quant(mels.map(r => r[m]), 0.08) * 1.5);
   const level = Float64Array.from({ length: MELS }, (_, m) => quant(t.map(i => mels[i][m]), 0.8) || 1e-9);
-  return { mels, t, n, en, hi, thr, noise, level };
+  return { x, frame, mels, t, n, en, hi, thr, noise, level };
 }
 
 // floor = ruído relativo ao nível da fala, por banda
@@ -90,8 +94,19 @@ function vectors(A, floor, stat = A.t) {
   });
   for (const i of stat) for (let k = 0; k < D; k++) mu[k] += full[i][k] / (stat.length || 1);
   for (const i of stat) for (let k = 0; k < D; k++) sd[k] += (full[i][k] - mu[k]) ** 2 / (stat.length || 1);
-  return t.map(i => Float32Array.from(full[i], (c, k) => ((c - mu[k]) / Math.sqrt(sd[k] + 1e-6)) * (k < CEPS ? 1 : W)));
+  const z = full.map(f => Float32Array.from(f, (c, k) => ((c - mu[k]) / Math.sqrt(sd[k] + 1e-6)) * (k < CEPS ? 1 : W)));
+  // cada quadro com o seu contexto, projetado nas direções que separam os sons e ignoram o que varia de uma leitura para outra
+  return t.map(i => {
+    const s = new Float32Array(CTX.length * CEPS + CEPS);
+    let o = 0;
+    for (const d of CTX) { const f = z[Math.max(0, Math.min(n - 1, i + d))]; for (let k = 0; k < (d ? CEPS : D); k++) s[o++] = f[k]; }
+    return metric ? Float32Array.from(metric, r => { let v = 0; for (let k = 0; k < r.length; k++) v += r[k] * s[k]; return v; }) : s;
+  });
 }
+const CTX = [-4, -2, 0, 2, 4];
+let metric = METRIC;
+// só para os testes
+export function setMetric(m) { metric = m; }
 
 // Prepara o par: os dois com o mesmo fundo de ruído (o maior dos dois), para o carro não parecer erro.
 export function pair(A, B, stat) {
@@ -158,7 +173,23 @@ export function align(Ra, Qa, { pen = 0.12, ctx = 2, gain = 0.78, skipR = 0.25, 
 
 // Julga a repetição. ref, att = analyze(gravação da mishna), analyze(repetição). from/until = trecho pedido (s, na gravação).
 // Devolve { endT: até onde leu (s), bad: [{ a, b (s na gravação), qa, qb (s na repetição ou -1), peak }], cost, score }
-export function judge(ref, att, from, until, { theta = 0.8, hard = 0.9, win = 7, edge = 0.25, jump = 0.5 } = {}) {
+export function judge(ref, att, from, until, opt = {}) {
+  let best = judgeAt(ref, att, from, until, opt);
+  const ok = r => r.score >= 0.8 && !r.bad.some(b => b.hard);
+  // ritmo diferente não é erro: se não encaixou, compara de novo com a velocidade ajustada
+  if (best.silent || (ok(best) && best.pace > 0.85 && best.pace < 1.18)) return best;
+  const tried = [1];
+  for (const s of [best.pace, 1.3, 0.78]) {
+    const v = Math.max(0.65, Math.min(1.6, s));
+    if (tried.some(p => Math.abs(p / v - 1) < 0.1)) continue;
+    tried.push(v);
+    const r = judgeAt(ref, analyze(att.x, v), from, until, opt);
+    if (!r.silent && r.mean < best.mean - 0.01) best = r;
+  }
+  return best;
+}
+
+function judgeAt(ref, att, from, until, { theta = 0.8, hard = 0.86, win = 13, edge = 0.25, jump = 0.5, slack = 0.45, skipMean = 0.8, grow = 0.02, meanMax = 0.76 } = {}) {
   // sons fracos que o barulho do carro esconderia na repetição não são julgados
   const thr = Math.max(ref.thr, Math.min(ref.hi - 4, ref.hi - (att.hi - att.thr) + 2));
   let t = voiced(ref.en, thr).filter(i => i * FRAME >= from - 0.05);
@@ -175,16 +206,28 @@ export function judge(ref, att, from, until, { theta = 0.8, hard = 0.9, win = 7,
   if (endT > until + 1) { al = align(R, att, {}, upTo(endT)); endT = al.end ? t[al.end - 1] * FRAME : from; }
   // quadros que contam: o trecho pedido, e o que leu a mais
   const K = t.filter(i => i * FRAME <= Math.max(until, endT)).length;
+  // sons fracos (fim de palavra sumindo, respiração) pesam menos
+  const wt = t.slice(0, K).map(i => Math.max(0.15, Math.min(1, (ref.en[i] - (ref.hi - 26)) / 14)));
   const c = Array.from({ length: K }, (_, i) => (Number.isNaN(al.cost[i]) ? 1.05 : Math.min(al.cost[i], 1.3)));
-  const sm = c.map((_, i) => { let s = 0, k = 0; for (let j = Math.max(0, i - win); j <= Math.min(K - 1, i + win); j++) { s += c[j]; k++; } return s / k; });
+  // nas pontas, um pedacinho que ficou de fora não é erro: o corte ali é estimado, e a voz vai sumindo
+  const free = (i0, step2) => {
+    let k = i0, s = 0;
+    while (k >= 0 && k < K && Number.isNaN(al.cost[k])) { s += wt[k]; k += step2; }
+    if (s * FRAME * step <= slack) for (let i = i0; i !== k; i += step2) { wt[i] = 0.15; c[i] = 0.6; }
+  };
+  free(0, 1);
+  free(K - 1, -1);
+  const sm = c.map((_, i) => { let s = 0, k = 0; for (let j = Math.max(0, i - win); j <= Math.min(K - 1, i + win); j++) { s += c[j] * wt[j]; k += wt[j]; } return s / k; });
   // trecho pulado: a gravação andou 'jump' s de fala e a repetição quase não andou
   const L = Math.round(jump / FRAME / step), skipped = new Uint8Array(K);
   for (let i = 0; i + L < K; i++) {
     if (al.q[i] < 0 || al.q[i + L] < 0 || al.q[i + L] - al.q[i] > 0.22 * L) continue;
     let s = 0;
     for (let j = i; j <= i + L; j++) s += c[j];
-    if (s / (L + 1) > 0.72) skipped.fill(1, i, i + L + 1);
+    if (s / (L + 1) > skipMean) skipped.fill(1, i, i + L + 1);
   }
+  // quanto mais longa a leitura, mais chances de um lugar parecer errado por acaso
+  hard += Math.max(0, grow * Math.log2((K * step * FRAME) / 6));
   const bad = [];
   for (let i = 0; i < K; i++) {
     if (sm[i] <= theta && !skipped[i]) continue;
@@ -198,7 +241,7 @@ export function judge(ref, att, from, until, { theta = 0.8, hard = 0.9, win = 7,
       let qi = i, qj = j;
       while (qi > 0 && al.q[qi] < 0) qi--;
       while (qj < K - 1 && al.q[qj] < 0) qj++;
-      const qa = al.q[qi] < 0 ? -1 : att.t[al.q[qi]] * FRAME, qb = al.q[qj] < 0 ? -1 : (att.t[al.q[qj]] + 1) * FRAME;
+      const qa = al.q[qi] < 0 ? -1 : att.t[al.q[qi]] * att.frame, qb = al.q[qj] < 0 ? -1 : (att.t[al.q[qj]] + 1) * att.frame;
       const r = { a, b, qa, qb, peak, n: j - i + 1, hard: peak >= hard || skip, skip }, l = bad.at(-1);
       // pedaços vizinhos são o mesmo erro
       if (l && a - l.b < 0.3) Object.assign(l, { b, qa: l.qa < 0 ? qa : l.qa, qb: qb < 0 ? l.qb : qb, peak: Math.max(l.peak, peak), n: l.n + r.n, hard: l.hard || r.hard, skip: l.skip && skip });
@@ -206,9 +249,14 @@ export function judge(ref, att, from, until, { theta = 0.8, hard = 0.9, win = 7,
     }
     i = j;
   }
-  const badN = bad.reduce((s, r) => s + r.n, 0);
+  const used = al.q.findLastIndex(q => q >= 0), first = al.q.findIndex(q => q >= 0);
+  // ritmo: tempo na gravação / tempo na repetição
+  const pace = used > first ? ((used - first) / Math.max(1, al.q[used] - al.q[first])) * (FRAME / att.frame) : 1;
+  // no conjunto não parece este trecho: disse outra coisa
   const mean = c.reduce((a, b) => a + b, 0) / (K || 1);
-  return { silent: false, endT, bad, frames: K, score: K ? 1 - badN / K : 0, mean };
+  if (K && mean > meanMax && !bad.some(b => b.hard)) bad.splice(0, bad.length, { a: from, b: Math.min(until, t[K - 1] * FRAME), qa: -1, qb: -1, peak: mean, n: K, hard: true, skip: false });
+  const badN = bad.reduce((s, r) => s + r.n, 0);
+  return { silent: false, endT, bad, frames: K, score: K ? 1 - badN / K : 0, mean, pace };
 }
 
 // O usuário disse duas vezes a mesma coisa neste lugar? (então é o jeito dele de falar, e não um erro)
