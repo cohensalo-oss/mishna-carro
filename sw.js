@@ -1,7 +1,7 @@
 // שומר את האפליקציה כדי שתיפתח גם בלי אינטרנט.
 // גרסה חדשה יורדת בשלמותה וממתינה; היא נכנסת לפעולה רק כשהמשתמש לוחץ "עדכון" (app.js).
 // VERSION משתנה יחד עם app.js: tools/bump.py
-const VERSION = 9;
+const VERSION = 10;
 const CACHE = 'mishna-carro-v' + VERSION;
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'db.js', 'text.js', 'audio.js', 'shinun.js', 'match.js', 'metric.js', 'lesson.js', 'data.js',
   'lessons.json', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
