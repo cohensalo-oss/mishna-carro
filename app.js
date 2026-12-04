@@ -7,14 +7,14 @@ import * as L from './lesson.js';
 import * as M from './match.js';
 
 // muda junto com sw.js: use tools/bump.py
-const VERSION = 10;
+const VERSION = 11;
 
 const app = document.getElementById('app');
 const dock = document.getElementById('dock');
 const dockExtra = document.getElementById('dock-extra');
 const byId = Object.fromEntries(TRACTATES.map(t => [t.id, t]));
 
-const DEFAULTS = { repeats: 3, shinun: true, parts: true, partMax: 16, check: 'audio', level: 'normal', threshold: 80, attempts: 4, lesson: true, lessonRate: 1, advance: true };
+const DEFAULTS = { denoise: true, repeats: 3, shinun: true, parts: true, partMax: 16, check: 'audio', level: 'normal', threshold: 80, attempts: 4, lesson: true, lessonRate: 1, advance: true };
 let settings = { ...DEFAULTS };
 
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -169,7 +169,7 @@ async function upload() {
     <div class="spacer"></div>
     <button class="big" id="file">📁 העלאת קובץ שמע</button>
     <input type="file" id="fileIn" accept="audio/*,.m4a,.mp3,.aac,.wav,.ogg,.opus,.webm" hidden>
-    <p class="muted small">בהקלטה כאן לוחצים "המשנה הבאה" כשמתחילים כל משנה, והחיתוך מדויק.
+    <p class="muted small">בהקלטה כאן לוחצים "המשנה הבאה" בסוף כל משנה: כל משנה נשמרת בקובץ משלה, ואחר כך אפשר להקליט מחדש משנה אחת בלבד.
       בהעלאת קובץ האפליקציה מחפשת את ההפסקות בין המשניות, ואפשר לתקן אחר כך.</p>`;
   const trSel = $('#tr'), chSel = $('#ch');
   const fillCh = async keep => {
@@ -180,7 +180,7 @@ async function upload() {
   };
   const info = async () => {
     const have = await db.get('chapters', chKey(trSel.value, chSel.value));
-    $('#info').textContent = have ? '⚠️ הפרק הזה כבר מוקלט. הקלטה חדשה תחליף את הקודמת.' : '';
+    $('#info').textContent = have ? '⚠️ הפרק הזה כבר מוקלט. הקלטה חדשה תחליף את כולו. כדי לתקן משנה אחת, הקליטו אותה מחדש בדף הפרק (לימוד ← הפרק).' : '';
   };
   trSel.onchange = () => fillCh(1);
   chSel.onchange = info;
@@ -200,65 +200,126 @@ async function upload() {
 // gravação ou arquivo ainda não salvos, passados para a tela de revisão
 let pendingUpload = null;
 
+// ---------------- áudio do capítulo ----------------
+// Capítulo gravado no app: um arquivo por mishna (parts). Capítulo antigo ou enviado como arquivo: um áudio só (audio + cuts).
+// Uma mishna regravada num capítulo antigo vira parts: as outras apontam para o trecho do áudio antigo (range).
+const nOf = rec => rec.n || rec.parts?.length || rec.cuts.length - 1;
+async function chapterAudio(rec) {
+  if (!rec.parts) return { raw: await A.decode(rec.audio), cuts: rec.cuts };
+  let whole = null;
+  const list = [];
+  for (const p of rec.parts) {
+    if (p.blob) list.push(await A.decode(p.blob));
+    else { whole ||= await A.decode(rec.audio); list.push(A.sliceBuffer(whole, p.range[0], p.range[1])); }
+  }
+  const { buf, cuts } = A.concatBuffers(list);
+  return { raw: buf, cuts };
+}
+// o que se ouve: com menos ruído de fundo (a comparação no שינון usa o original)
+const forEars = raw => (settings.denoise ? A.denoise(raw) : raw);
+
 // ---------------- gravar no app ----------------
-async function record(tid, ch) {
-  const tr = byId[tid]; ch = +ch;
-  app.innerHTML = `${header(title(tr, ch), '#/upload')}<p class="muted">טוען את הטקסט…</p>`;
+// Cada "המשנה הבאה" fecha o arquivo da mishna e abre outro. only = regravar só essa mishna.
+async function record(tid, ch, only) {
+  const tr = byId[tid]; ch = +ch; only = +only || 0;
+  const back = only ? `#/chapter/${tid}/${ch}` : '#/upload';
+  app.innerHTML = `${header(title(tr, ch), back)}<p class="muted">טוען את הטקסט…</p>`;
   const text = await chapterText(tr, ch);
-  let cur = 0, rec = null, marks = [], tick;
+  const old = only ? await db.get('chapters', chKey(tid, ch)) : null;
+  if (only && (!old || only > nOf(old))) { go('#/upload'); return; }
+  const first = only ? only - 1 : 0, last = only ? only - 1 : text.length - 1;
+  let cur = first, rec = null, stream = null, files = [], durs = [], tick, busy = false;
+  const elapsed = () => durs.reduce((a, b) => a + b, 0) + (rec ? rec.elapsed() : 0);
   const draw = () => {
     const recording = !!rec;
-    app.innerHTML = `${header(title(tr, ch), '#/upload')}
-      <div class="row"><span class="timer" id="timer">${recording ? '<span class="rec-dot"></span> ' : ''}${fmt(rec ? rec.elapsed() : 0)}</span>
-        <span class="grow"></span><span class="muted">משנה ${cur + 1} מתוך ${text.length}</span></div>
+    app.innerHTML = `${header(title(tr, ch), back)}
+      <div class="row"><span class="timer" id="timer">${recording ? '<span class="rec-dot"></span> ' : ''}${fmt(elapsed())}</span>
+        <span class="grow"></span><span class="muted">${only ? `הקלטה מחדש של משנה ${gem(only)}` : `משנה ${cur + 1} מתוך ${text.length}`}</span></div>
       <div class="prompter"><div class="label">משנה ${gem(cur + 1)}</div><div class="he">${esc(text[cur])}</div></div>
-      ${cur + 1 < text.length ? `<div class="prompter next"><div class="label">הבאה: משנה ${gem(cur + 2)}</div><div class="he">${esc(text[cur + 1])}</div></div>` : ''}
+      ${cur < last ? `<div class="prompter next"><div class="label">הבאה: משנה ${gem(cur + 2)}</div><div class="he">${esc(text[cur + 1])}</div></div>` : ''}
       <div style="position:sticky;bottom:12px;display:grid;gap:10px">
       ${!recording ? `<button class="huge primary" id="start">🎙️ התחלת הקלטה</button>
-        <p class="muted small center">מתחילים לקרוא את משנה א. בסוף כל משנה לוחצים "הבאה".</p>` : `
-        <button class="huge primary" id="next">${cur + 1 < text.length ? 'המשנה הבאה ‹' : '✓ סיום'}</button>
+        <p class="muted small center">${only ? `קוראים את משנה ${gem(only)} ולוחצים "סיום". שאר המשניות נשארות כמו שהן.` : 'מתחילים לקרוא את משנה א. בסוף כל משנה לוחצים "הבאה": כל משנה נשמרת בקובץ משלה, ואפשר להקליט אותה מחדש לבד.'}</p>` : `
+        <button class="huge primary" id="next">${cur < last ? 'המשנה הבאה ‹' : '✓ סיום'}</button>
         <div class="controls">
-          <button id="undo" ${cur === 0 ? 'disabled' : ''}>↶<small>אחורה</small></button>
+          <button id="undo" ${cur === first ? 'disabled' : ''}>↶<small>אחורה</small></button>
           <button id="pause">${rec.paused() ? '▶' : '⏸'}<small>${rec.paused() ? 'המשך' : 'השהיה'}</small></button>
           <button id="stop" class="danger">✕<small>ביטול</small></button>
         </div>`}
       </div>`;
     $('#start')?.addEventListener('click', start);
     $('#next')?.addEventListener('click', next);
-    $('#undo')?.addEventListener('click', () => { marks.pop(); cur--; draw(); });
+    $('#undo')?.addEventListener('click', undo);
     $('#pause')?.addEventListener('click', () => { rec.paused() ? rec.resume() : rec.pause(); draw(); });
     $('#stop')?.addEventListener('click', async () => {
       if (!confirm('למחוק את ההקלטה הזאת?')) return;
-      await rec.stop(); rec = null; go('#/upload');
+      await stopAll(); go(back);
     });
   };
+  const stopAll = async () => { clearInterval(tick); if (rec) await rec.stop(); rec = null; stream?.getTracks().forEach(t => t.stop()); stream = null; };
   const start = async () => {
     try {
       A.ac();
-      rec = await A.startRecorder();
+      stream = await A.openStream();
+      rec = await A.startRecorder(stream);
     } catch (e) {
       toast('אין גישה למיקרופון: ' + e.message, 5000);
       return;
     }
     await wake(true);
-    tick = setInterval(() => { const t = document.getElementById('timer'); if (t && rec) t.innerHTML = '<span class="rec-dot"></span> ' + fmt(rec.elapsed()); }, 250);
+    tick = setInterval(() => { const t = document.getElementById('timer'); if (t && rec) t.innerHTML = '<span class="rec-dot"></span> ' + fmt(elapsed()); }, 250);
     draw();
   };
+  // fecha o arquivo desta mishna
+  const close = async () => { const d = rec.elapsed(), blob = await rec.stop(); rec = null; return [blob, d]; };
   const next = async () => {
-    if (cur + 1 < text.length) {
-      marks.push(rec.elapsed());
-      cur++;
-      draw();
-      return;
-    }
-    clearInterval(tick);
-    const total = rec.elapsed();
-    const blob = await rec.stop();
-    rec = null;
-    pendingUpload = { blob, tid, ch, source: 'rec', marks: [0, ...marks, total] };
-    go(`#/review/${tid}/${ch}/new`);
+    if (busy) return;
+    busy = true;
+    try {
+      const [blob, d] = await close();
+      files.push(blob); durs.push(d);
+      if (cur < last) {
+        cur++;
+        rec = await A.startRecorder(stream);
+        draw();
+        return;
+      }
+      await stopAll();
+      await save();
+    } finally { busy = false; }
   };
-  onLeave(async () => { clearInterval(tick); if (rec) await rec.stop(); await wake(false); });
+  // volta para a mishna anterior: ela e a atual são gravadas de novo
+  const undo = async () => {
+    if (busy || cur === first) return;
+    busy = true;
+    try {
+      await close();
+      files.pop(); durs.pop();
+      cur--;
+      rec = await A.startRecorder(stream);
+      draw();
+    } finally { busy = false; }
+  };
+  const save = async () => {
+    const key = chKey(tid, ch);
+    if (only) {
+      const cur0 = await db.get('chapters', key);
+      const parts = cur0.parts ? cur0.parts.slice() : cur0.cuts.slice(0, -1).map((a, i) => ({ range: [a, cur0.cuts[i + 1]] }));
+      parts[only - 1] = { blob: files[0] };
+      await db.put('chapters', key, { ...cur0, parts, n: nOf(cur0), updated: Date.now() });
+      toast(`משנה ${gem(only)} נשמרה ✓`);
+    } else {
+      const was = await db.get('chapters', key);
+      await db.put('chapters', key, {
+        key, tid, ch, n: text.length, parts: files.map(blob => ({ blob })), mime: files[0]?.type,
+        created: was?.created || Date.now(), updated: Date.now(),
+      });
+      toast('הפרק נשמר ✓');
+    }
+    navigator.storage?.persist?.();
+    go(`#/chapter/${tid}/${ch}`);
+  };
+  onLeave(async () => { await stopAll(); await wake(false); });
   draw();
 }
 
@@ -275,6 +336,7 @@ async function review(tid, ch, mode) {
   } else {
     const rec = await db.get('chapters', chKey(tid, ch));
     if (!rec) { go('#/study'); return; }
+    if (rec.parts) { go(`#/chapter/${tid}/${ch}`); return; } // um arquivo por mishna: não há cortes para ajustar
     blob = rec.audio;
     cuts = rec.cuts;
   }
@@ -362,7 +424,7 @@ async function chapter(tid, ch) {
   if (!rec) { go('#/study'); return; }
   let lessons = [], lessonErr = '';
   try {
-    lessons = await Promise.all(rec.cuts.slice(0, -1).map(async (_, i) => {
+    lessons = await Promise.all(Array.from({ length: nOf(rec) }, async (_, i) => {
       const l = await L.lessonOf(tr, ch, i + 1);
       if (!l) return null;
       const { merged } = await L.allMarks(l.id);
@@ -370,18 +432,35 @@ async function chapter(tid, ch) {
     }));
   } catch (e) { lessonErr = e.message; }
   const lessonInfo = i => { const l = lessons[i]; return l ? `שיעור ${l.n}${l.exact ? ' ✓' : ''}` : ''; };
+  const n = nOf(rec);
   app.innerHTML = `${header(title(tr, ch), '#/study')}
     <button class="huge primary" data-href="#/car/${tid}/${ch}/1">🚗 מתחילים מההתחלה</button>
     <h2>בחירת משנה</h2>
-    <div class="mgrid">${rec.cuts.slice(0, -1).map((_, i) => `
+    <div class="mgrid">${Array.from({ length: n }, (_, i) => `
       <button data-href="#/car/${tid}/${ch}/${i + 1}">${gem(i + 1)}<small>${lessonInfo(i)}</small></button>`).join('')}</div>
+    <h2>הקלטה מחדש של משנה אחת</h2>
+    <p class="muted small">רק המשנה שבוחרים מוקלטת מחדש. השאר נשארות כמו שהן.</p>
+    <div class="list">${Array.from({ length: n }, (_, i) => `
+      <div class="item"><span class="num">${gem(i + 1)}</span><span class="grow">משנה ${gem(i + 1)}</span>
+        <button data-hear="${i}" aria-label="השמעה">▶</button><button data-href="#/record/${tid}/${ch}/${i + 1}" aria-label="הקלטה מחדש">🎙️</button></div>`).join('')}</div>
     <div class="spacer"></div>
     ${lessonErr ? `<p class="muted small">${esc(lessonErr)}</p>` : lessons.some(Boolean) ? '' : '<p class="muted small">לא מצאתי באתר משנה יומית שיעורים לפרק הזה, ולכן ברכב יהיו רק הקריאה והשינון.</p>'}
     <div class="row">
-      <button data-href="#/review/${tid}/${ch}/edit">✂️ כיוון חיתוכים</button>
-      <button data-href="#/record/${tid}/${ch}">🎙️ הקלטה מחדש</button>
+      ${rec.parts ? '' : `<button data-href="#/review/${tid}/${ch}/edit">✂️ כיוון חיתוכים</button>`}
+      <button data-href="#/record/${tid}/${ch}">🎙️ הקלטת כל הפרק מחדש</button>
       <button class="danger" id="del">🗑 מחיקה</button>
     </div>`;
+  // ouvir uma mishna (para decidir se vale regravar)
+  let audio = null, playing = null;
+  const stopPlay = () => { playing?.abort(); playing = null; };
+  onLeave(stopPlay);
+  $$('[data-hear]').forEach(b => b.onclick = async () => {
+    stopPlay();
+    const ctl = (playing = new AbortController()), i = +b.dataset.hear;
+    if (!audio) { toast('טוען…', 1500); const { raw, cuts } = await chapterAudio(rec); audio = { buf: forEars(raw), raw, cuts }; }
+    if (ctl.signal.aborted) return;
+    await A.playRange(audio.buf, ...A.trimRange(audio.raw, audio.cuts[i], audio.cuts[i + 1]), ctl.signal);
+  });
   $('#del').onclick = async () => {
     if (!confirm(`למחוק את ההקלטה של ${title(tr, ch)}? אי אפשר לבטל את זה.`)) return;
     await db.del('chapters', chKey(tid, ch));
@@ -406,7 +485,7 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 async function car(tid, ch, m) {
   const tr = byId[tid];
   let pos = { ch: +ch, m: +m };
-  let chap = null, buf = null, text = null;
+  let chap = null, buf = null, raw = null, text = null;
   let stageCtl = null;          // aborta a etapa atual (pular)
   let sessionOver = false;
   let paused = false, resumeWait = null;
@@ -473,8 +552,10 @@ async function car(tid, ch, m) {
     if (chap && chap.ch === c) return true;
     const r = await db.get('chapters', chKey(tid, c));
     if (!r) return false;
-    chap = r;
-    buf = await A.decode(r.audio);
+    const ca = await chapterAudio(r);
+    chap = { ...r, cuts: ca.cuts };
+    raw = ca.raw;
+    buf = forEars(raw);
     text = await chapterText(tr, c);
     return true;
   }
@@ -520,8 +601,8 @@ async function car(tid, ch, m) {
   let ref = null; // análise da gravação desta mishna (tempos contados a partir de seg[0])
   const audioCheck = () => settings.check === 'audio';
   async function loadRef(seg) {
-    const a = Math.max(0, Math.round(seg[0] * buf.sampleRate)), b = Math.round(seg[1] * buf.sampleRate);
-    ref = M.analyze(await A.resample(buf.getChannelData(0).slice(a, b), buf.sampleRate, M.RATE));
+    const a = Math.max(0, Math.round(seg[0] * raw.sampleRate)), b = Math.round(seg[1] * raw.sampleRate);
+    ref = M.analyze(await A.resample(raw.getChannelData(0).slice(a, b), raw.sampleRate, M.RATE));
   }
   // palavras que caem dentro de [a,b] (s, na gravação inteira)
   const wordsIn = (seg, a, b, w0, w1) => {
@@ -741,9 +822,9 @@ async function car(tid, ch, m) {
 
   async function runMishna() {
     // sem o silêncio do começo e do fim
-    const seg = A.trimRange(buf, chap.cuts[pos.m - 1], chap.cuts[pos.m]);
+    const seg = A.trimRange(raw, chap.cuts[pos.m - 1], chap.cuts[pos.m]);
     tokens = tokenize(text[pos.m - 1]);
-    bounds = A.wordBounds(buf, seg, tokens.map(t => t.norm.length + 1), tokens.map(t => t.brk));
+    bounds = A.wordBounds(raw, seg, tokens.map(t => t.norm.length + 1), tokens.map(t => t.brk));
     $('#ttl').textContent = title(tr, pos.ch, pos.m);
     prog.style.width = (100 * pos.m / text.length) + '%';
     heardEl.textContent = '';
@@ -907,6 +988,7 @@ async function settingsView() {
   const s = settings;
   const est = await navigator.storage?.estimate?.().catch(() => null);
   app.innerHTML = `${header('הגדרות')}
+    <label class="switch"><span>הפחתת רעשי רקע<small>בהשמעת ההקלטות שלך: מנמיך רעש קבוע (מנוע, מזגן, רחש)</small></span><input type="checkbox" id="denoise" ${s.denoise ? 'checked' : ''}></label>
     <label class="field"><span>כמה פעמים לשמוע את הקריאה שלך</span>
       <select id="repeats">${[1, 2, 3, 4, 5].map(n => `<option ${n === s.repeats ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
     <label class="switch"><span>שינון בעל פה<small>האפליקציה מקשיבה לחזרה שלך ומתקנת</small></span><input type="checkbox" id="shinun" ${s.shinun ? 'checked' : ''}></label>
@@ -939,7 +1021,7 @@ async function settingsView() {
   const save = async () => { await db.put('kv', 'settings', settings); };
   for (const k of ['repeats', 'partMax', 'threshold', 'attempts', 'lessonRate']) $('#' + k).onchange = e => { settings[k] = +e.target.value; L.setRate(settings.lessonRate); save(); };
   for (const k of ['check', 'level']) $('#' + k).onchange = e => { settings[k] = e.target.value; save(); };
-  for (const k of ['shinun', 'parts', 'lesson', 'advance']) $('#' + k).onchange = e => { settings[k] = e.target.checked; save(); };
+  for (const k of ['denoise', 'shinun', 'parts', 'lesson', 'advance']) $('#' + k).onchange = e => { settings[k] = e.target.checked; save(); };
   $('#test').onclick = async () => {
     $('#heard').textContent = '…';
     try {
@@ -957,7 +1039,10 @@ const b64 = blob => new Promise(r => { const fr = new FileReader(); fr.onload = 
 async function exportBackup() {
   toast('מכין גיבוי…');
   const chapters = [];
-  for (const [, c] of await db.entries('chapters')) chapters.push({ ...c, audio: await b64(c.audio) });
+  for (const [, c] of await db.entries('chapters')) {
+    chapters.push({ ...c, audio: c.audio ? await b64(c.audio) : undefined,
+      parts: c.parts ? await Promise.all(c.parts.map(async p => (p.blob ? { blob: await b64(p.blob) } : p))) : undefined });
+  }
   const kv = Object.fromEntries((await db.entries('kv')).filter(([k]) => k !== 'lastUpload'));
   const blob = new Blob([JSON.stringify({ app: 'mishna-carro', v: 1, chapters, kv })], { type: 'application/json' });
   const a = document.createElement('a');
@@ -973,8 +1058,10 @@ async function importBackup(file) {
     if (data.app !== 'mishna-carro') throw new Error('הקובץ הזה אינו גיבוי של האפליקציה');
     if (!confirm(`לייבא ${data.chapters.length} פרקים? פרקים שכבר קיימים יוחלפו.`)) return;
     for (const c of data.chapters) {
-      const audio = await (await fetch(c.audio)).blob();
-      await db.put('chapters', c.key, { ...c, audio });
+      const blob = async u => (await fetch(u)).blob();
+      const audio = c.audio ? await blob(c.audio) : undefined;
+      const parts = c.parts ? await Promise.all(c.parts.map(async p => (p.blob ? { blob: await blob(p.blob) } : p))) : undefined;
+      await db.put('chapters', c.key, { ...c, audio, parts });
     }
     for (const [k, v] of Object.entries(data.kv || {})) await db.put('kv', k, v);
     settings = { ...DEFAULTS, ...((await db.get('kv', 'settings')) || {}) };

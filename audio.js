@@ -72,10 +72,13 @@ export function cue(kind) {
 }
 
 // ---------- gravação ----------
-export async function startRecorder() {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true },
-  });
+export const openStream = () => navigator.mediaDevices.getUserMedia({
+  audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true },
+});
+
+// own = microfone aberto aqui (fecha no fim); senão usa o stream recebido e o deixa aberto (um arquivo por mishna)
+export async function startRecorder(shared) {
+  const stream = shared || await openStream();
   const types = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm', 'audio/ogg;codecs=opus'];
   const mime = types.find(t => window.MediaRecorder?.isTypeSupported?.(t)) || '';
   const mr = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 48000 } : {});
@@ -90,7 +93,7 @@ export async function startRecorder() {
     resume() { if (pausedAt) { mr.resume(); pausedTotal += performance.now() - pausedAt; pausedAt = 0; } },
     stop: () => new Promise(r => {
       mr.onstop = () => {
-        stream.getTracks().forEach(t => t.stop());
+        if (!shared) stream.getTracks().forEach(t => t.stop());
         r(new Blob(chunks, { type: mr.mimeType || mime || 'audio/webm' }));
       };
       mr.stop();
@@ -165,6 +168,96 @@ export function toBuffer(data, rate) {
   const b = ac().createBuffer(1, data.length, rate);
   b.copyToChannel(data.map(v => v * g), 0);
   return b;
+}
+
+// ---------- juntar e cortar ----------
+export function sliceBuffer(buf, a, b) {
+  const r = buf.sampleRate, i0 = Math.max(0, Math.round(a * r)), i1 = Math.min(buf.length, Math.round(b * r));
+  const out = ac().createBuffer(1, Math.max(1, i1 - i0), r);
+  out.copyToChannel(buf.getChannelData(0).slice(i0, i1), 0);
+  return out;
+}
+
+// Junta os áudios (um por mishna) com um pequeno silêncio entre eles. cuts[i] = onde começa a mishna i.
+export function concatBuffers(list, gap = 0.4) {
+  const r = ac().sampleRate, g = Math.round(gap * r);
+  const parts = list.map(b => (b.sampleRate === r ? b.getChannelData(0) : null) || stretch(b.getChannelData(0), b.sampleRate, r));
+  const out = ac().createBuffer(1, Math.max(1, parts.reduce((s, x) => s + x.length + g, 0)), r), d = out.getChannelData(0);
+  const cuts = [0];
+  let p = 0;
+  for (const x of parts) { d.set(x, p); p += x.length + g; cuts.push(p / r); }
+  return { buf: out, cuts };
+}
+function stretch(x, from, to) {
+  const o = new Float32Array(Math.floor((x.length * to) / from));
+  for (let i = 0; i < o.length; i++) { const t = (i * from) / to, k = Math.floor(t); o[i] = x[k] + ((x[k + 1] ?? x[k]) - x[k]) * (t - k); }
+  return o;
+}
+
+// ---------- menos ruído de fundo ----------
+// Subtração espectral: estima o ruído constante (carro, ventilador, chiado) pelos trechos mais quietos de cada
+// frequência e o abaixa, sem mexer na voz. Não apaga ruídos súbitos (buzina, porta).
+export function denoise(buf, { amount = 1.6, floor = 0.12 } = {}) {
+  const x = buf.getChannelData(0), N = 512, H = 256, B = N / 2 + 1;
+  const n = Math.max(1, Math.floor((x.length - N) / H) + 1);
+  // raiz da janela de Hann na análise e na síntese: com metade de sobreposição, a soma volta ao sinal original
+  const win = Float32Array.from({ length: N }, (_, i) => Math.sin((Math.PI * (i + 0.5)) / N));
+  const re = new Float64Array(N), im = new Float64Array(N);
+  const frame = f => { for (let i = 0; i < N; i++) { re[i] = (x[f * H + i] || 0) * win[i]; im[i] = 0; } fftN(re, im, false); };
+  // 1ª passada (1 quadro em 3): histograma do nível (dB) de cada frequência
+  const BINS = 200, hist = new Uint32Array(B * BINS);
+  let cnt = 0;
+  for (let f = 0; f < n; f += 3, cnt++) {
+    frame(f);
+    for (let k = 0; k < B; k++) hist[k * BINS + Math.max(0, Math.min(BINS - 1, Math.round(10 * Math.log10(re[k] * re[k] + im[k] * im[k] + 1e-14) + 140)))]++; // -140 a +60 dB
+  }
+  // ruído de cada frequência: o nível que só 15% dos quadros ficam abaixo. Num trecho só de ruído, 15% dos quadros
+  // ficam abaixo de 0,16 × a média (a potência de um quadro varia muito), por isso × 6
+  const noise = new Float32Array(B);
+  for (let k = 0; k < B; k++) {
+    let c = 0, j = 0;
+    for (; j < BINS; j++) { c += hist[k * BINS + j]; if (c >= cnt * 0.15) break; }
+    noise[k] = 6 * 10 ** ((j - 140) / 10);
+  }
+  // 2ª passada: abaixa cada frequência conforme quanto dela é ruído
+  const out = new Float32Array(x.length), g = new Float32Array(B), prev = new Float32Array(B).fill(1);
+  for (let f = 0; f < n; f++) {
+    frame(f);
+    for (let k = 0; k < B; k++) g[k] = Math.max(floor, 1 - (amount * noise[k]) / (re[k] * re[k] + im[k] * im[k] + 1e-14));
+    // suaviza entre frequências vizinhas e no tempo (evita o "som de água")
+    for (let k = 0; k < B; k++) {
+      const m = (g[Math.max(0, k - 1)] + 2 * g[k] + g[Math.min(B - 1, k + 1)]) / 4;
+      const v = Math.max(m, 0.5 * prev[k] + 0.5 * m, floor);
+      re[k] *= v; im[k] *= v; prev[k] = v;
+    }
+    for (let k = 1; k < N / 2; k++) { re[N - k] = re[k]; im[N - k] = -im[k]; }
+    fftN(re, im, true);
+    for (let i = 0; i < N; i++) { const j = f * H + i; if (j < out.length) out[j] += re[i] * win[i]; }
+  }
+  const o = ac().createBuffer(1, x.length, buf.sampleRate);
+  o.copyToChannel(out, 0);
+  return o;
+}
+function fftN(re, im, inv) {
+  const N = re.length;
+  for (let i = 1, j = 0; i < N; i++) {
+    let bit = N >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (let len = 2; len <= N; len <<= 1) {
+    const h = len >> 1, ang = ((inv ? 2 : -2) * Math.PI) / len, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < N; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < h; k++) {
+        const a = i + k, b = a + h, xr = re[b] * cr - im[b] * ci, xi = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - xr; im[b] = im[a] - xi; re[a] += xr; im[a] += xi;
+        const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
+      }
+    }
+  }
+  if (inv) for (let i = 0; i < N; i++) { re[i] /= N; im[i] /= N; }
 }
 
 // ---------- divisão automática ----------

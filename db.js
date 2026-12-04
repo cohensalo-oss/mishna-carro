@@ -54,7 +54,7 @@ export async function chapterList() {
     cur.onsuccess = () => {
       const c = cur.result;
       if (!c) return;
-      const { audio, ...meta } = c.value;
+      const { audio, parts, ...meta } = c.value;
       out.push(meta);
       c.continue();
     };
