@@ -59,7 +59,9 @@ def lessons_of(m):
         for i in range(1, cnt + 1):
             j += 1
             out.setdefault(ln(j), []).append((c, i))
-    return [(n, m['a'][n - 1], mem) for n, mem in sorted(out.items()) if n - 1 < len(m.get('a') or [])]
+    a = m.get('a') or []
+    # some lessons have no audio on the site (null)
+    return [(n, a[n - 1], mem) for n, mem in sorted(out.items()) if n - 1 < len(a) and a[n - 1]]
 
 def find_marks(segments, members):
     """segments: iterator of (start, end, text). Returns {"c:i": t}. Stops when all are found."""
